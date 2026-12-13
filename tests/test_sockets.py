@@ -1189,6 +1189,21 @@ class TestTCPListener:
         assert exc is not None
         assert listener.extra(SocketAttribute.raw_socket).fileno() == -1
 
+    async def test_accept_concurrent_aclose(self, family: AnyIPAddressFamily) -> None:
+        async with await create_tcp_listener(
+            local_host="localhost", family=family
+        ) as multi:
+            listener = multi.listeners[0]
+
+            async def accept() -> None:
+                with pytest.raises(ClosedResourceError):
+                    await listener.accept()
+
+            with fail_after(2):
+                async with create_task_group() as tg:
+                    tg.start_soon(accept)
+                    tg.start_soon(listener.aclose)
+
     async def test_send_after_eof(self, family: AnyIPAddressFamily) -> None:
         async def handle(stream: SocketStream) -> None:
             async with stream:

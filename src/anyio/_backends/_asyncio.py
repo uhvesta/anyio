@@ -1591,6 +1591,9 @@ class TCPSocketListener(abc.SocketListener):
 
         with self._accept_guard:
             await AsyncIOBackend.checkpoint()
+            if self._closed:
+                raise ClosedResourceError
+
             with CancelScope() as self._accept_scope:
                 try:
                     client_sock, _addr = await self._loop.sock_accept(self._raw_socket)
@@ -1601,6 +1604,11 @@ class TCPSocketListener(abc.SocketListener):
                     except (ValueError, NotImplementedError):
                         pass
 
+                    if self._closed:
+                        raise ClosedResourceError from None
+
+                    raise
+                except OSError:
                     if self._closed:
                         raise ClosedResourceError from None
 
