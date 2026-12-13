@@ -100,7 +100,10 @@ class MemoryObjectReceiveStream(ObjectReceiveStream[T_co], Generic[T_co]):
         if self._closed:
             raise ClosedResourceError
 
-        if self._state.waiting_senders:
+        if (
+            self._state.waiting_senders
+            and len(self._state.buffer) <= self._state.max_buffer_size
+        ):
             # Get the item from the next sender
             send_event, item = self._state.waiting_senders.popitem(last=False)
             self._state.buffer.append(item)
@@ -129,10 +132,27 @@ class MemoryObjectReceiveStream(ObjectReceiveStream[T_co], Generic[T_co]):
 
             try:
                 await receive_event.wait()
+            except BaseException:
+                # If an item was already handed off to this receiver before
+                # cancellation was delivered, forward it to the next eligible
+                # waiter or put it back at the front of the buffer so it is not
+                # silently lost.
+                if hasattr(receiver, "item"):
+                    while self._state.waiting_receivers:
+                        next_event, next_receiver = (
+                            self._state.waiting_receivers.popitem(last=False)
+                        )
+                        if not next_receiver.task_info.has_pending_cancellation():
+                            next_receiver.item = receiver.item
+                            next_event.set()
+                            break
+                    else:
+                        self._state.buffer.appendleft(receiver.item)
+                raise
             finally:
                 self._state.waiting_receivers.pop(receive_event, None)
                 if self._waiters is not None:
-                    self._waiters.remove(receive_event)
+                    self._waiters.discard(receive_event)
 
             try:
                 return receiver.item
