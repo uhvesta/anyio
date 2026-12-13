@@ -1110,3 +1110,33 @@ class TestCapacityLimiter:
         assert limiter.available_tokens >= 0
         assert limiter.statistics().borrowers == ("B",)
         limiter.release_on_behalf_of("B")
+
+    async def test_concurrent_waiters_same_borrower(self) -> None:
+        """
+        Two tasks waiting concurrently in acquire_on_behalf_of() for the same
+        borrower must both eventually acquire and release the limiter without
+        the second waiter overwriting the first waiter's wakeup event.
+        """
+        limiter = CapacityLimiter(1)
+        limiter.acquire_on_behalf_of_nowait("holder")
+        acquired: list[str] = []
+
+        async def waiter(name: str) -> None:
+            await limiter.acquire_on_behalf_of("shared")
+            try:
+                acquired.append(name)
+            finally:
+                limiter.release_on_behalf_of("shared")
+
+        with move_on_after(2) as scope:
+            async with create_task_group() as tg:
+                tg.start_soon(waiter, "w1")
+                await wait_all_tasks_blocked()
+                tg.start_soon(waiter, "w2")
+                await wait_all_tasks_blocked()
+                limiter.release_on_behalf_of("holder")
+
+        assert not scope.cancelled_caught, "Waiter deadlocked in acquire_on_behalf_of()"
+        assert sorted(acquired) == ["w1", "w2"]
+        assert limiter.borrowed_tokens == 0
+        assert limiter.statistics().tasks_waiting == 0

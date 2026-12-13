@@ -2098,7 +2098,7 @@ class CapacityLimiter(BaseCapacityLimiter):
     def __init__(self, total_tokens: float):
         self._total_tokens: float = 0
         self._borrowers: set[Any] = set()
-        self._wait_queue: OrderedDict[Any, asyncio.Event] = OrderedDict()
+        self._wait_queue: OrderedDict[asyncio.Event, Any] = OrderedDict()
         self.total_tokens = total_tokens
 
     async def __aenter__(self) -> None:
@@ -2128,10 +2128,7 @@ class CapacityLimiter(BaseCapacityLimiter):
 
         # Notify waiting tasks that they have acquired the limiter while
         # there is spare capacity.
-        while self._wait_queue and len(self._borrowers) < self._total_tokens:
-            borrower, event = self._wait_queue.popitem(last=False)
-            self._borrowers.add(borrower)
-            event.set()
+        self._notify_next_waiter()
 
     @property
     def borrowed_tokens(self) -> int:
@@ -2142,9 +2139,14 @@ class CapacityLimiter(BaseCapacityLimiter):
         return self._total_tokens - len(self._borrowers)
 
     def _notify_next_waiter(self) -> None:
-        """Hand a free token to the next task in line, if any."""
-        if self._wait_queue and len(self._borrowers) < self._total_tokens:
-            borrower, event = self._wait_queue.popitem(last=False)
+        """Hand free tokens to the next eligible waiting tasks in line, if any."""
+        for event, borrower in list(self._wait_queue.items()):
+            if len(self._borrowers) >= self._total_tokens:
+                break
+            if borrower in self._borrowers:
+                continue
+
+            del self._wait_queue[event]
             self._borrowers.add(borrower)
             event.set()
 
@@ -2171,11 +2173,11 @@ class CapacityLimiter(BaseCapacityLimiter):
             self.acquire_on_behalf_of_nowait(borrower)
         except WouldBlock:
             event = asyncio.Event()
-            self._wait_queue[borrower] = event
+            self._wait_queue[event] = borrower
             try:
                 await event.wait()
             except BaseException:
-                self._wait_queue.pop(borrower, None)
+                self._wait_queue.pop(event, None)
                 if event.is_set():
                     self._borrowers.discard(borrower)
                     self._notify_next_waiter()
