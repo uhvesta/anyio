@@ -546,3 +546,64 @@ async def test_memory_object_item_receiver_repr() -> None:
     receiver.item = "test_item"
     receiver_repr = repr(receiver)
     assert "item='test_item'" in receiver_repr
+
+
+@pytest.mark.parametrize("anyio_backend", asyncio_params)
+async def test_cancel_receiver_after_send_preserves_item() -> None:
+    """
+    Test that if a receiver task is natively cancelled after send()/send_nowait()
+    has handed an item to it (before the receiver resumes from Event.wait()),
+    the item is not silently dropped.
+    """
+    from asyncio import CancelledError, create_task
+
+    from anyio.lowlevel import checkpoint
+
+    send, receive = create_memory_object_stream[str](1)
+    with send, receive:
+        receive_task = create_task(receive.receive())
+        await wait_all_tasks_blocked()
+
+        async def sender() -> None:
+            await checkpoint()
+            send.send_nowait("hello")
+
+        async def canceller() -> None:
+            await checkpoint()
+            receive_task.cancel()
+
+        async with create_task_group() as tg:
+            tg.start_soon(sender)
+            tg.start_soon(canceller)
+
+        try:
+            item = await receive_task
+        except CancelledError:
+            assert receive.receive_nowait() == "hello"
+        else:
+            assert item == "hello"
+
+
+@pytest.mark.parametrize("anyio_backend", asyncio_params)
+async def test_cancel_receiver_after_send_forwards_to_next_receiver() -> None:
+    """
+    When max_buffer_size == 0 and the first waiting receiver is cancelled after
+    send_nowait() has handed off an item, the item must be forwarded to the next
+    waiting receiver rather than lost.
+    """
+    from asyncio import CancelledError, create_task
+
+    send, receive = create_memory_object_stream[str](0)
+    with send, receive:
+        first_task = create_task(receive.receive())
+        await wait_all_tasks_blocked()
+        second_task = create_task(receive.receive())
+        await wait_all_tasks_blocked()
+
+        send.send_nowait("hello")
+        first_task.cancel()
+
+        with pytest.raises(CancelledError):
+            await first_task
+
+        assert await second_task == "hello"
