@@ -420,6 +420,70 @@ class TestAsyncLRUCache:
         assert_type(await sleeper(1), None)
         assert_type(await foo(), str)
 
+    async def test_concurrent_maxsize_respected(self) -> None:
+        @lru_cache(maxsize=1)
+        async def fetch(key: int) -> int:
+            await checkpoint()
+            return key
+
+        async with create_task_group() as tg:
+            tg.start_soon(fetch, 1)
+            tg.start_soon(fetch, 2)
+
+        assert fetch.cache_info().currsize == 1
+        misses_before = fetch.cache_info().misses
+        await fetch(1)
+        await fetch(2)
+        assert fetch.cache_info().misses >= misses_before + 1
+
+    async def test_concurrent_eviction_after_failure(self) -> None:
+        should_fail = True
+
+        @lru_cache(maxsize=1)
+        async def fetch(key: int) -> int:
+            await checkpoint()
+            if key == 1 and should_fail:
+                raise RuntimeError("boom")
+            return key
+
+        async def call_fetch(key: int) -> int | None:
+            try:
+                return await fetch(key)
+            except RuntimeError:
+                return None
+
+        async with create_task_group() as tg:
+            tg.start_soon(call_fetch, 1)
+            tg.start_soon(call_fetch, 1)
+            tg.start_soon(call_fetch, 2)
+
+        should_fail = False
+        assert await fetch(1) == 1
+        assert fetch.cache_info().currsize == 1
+
+    @pytest.mark.parametrize("always_checkpoint", [False, True])
+    async def test_concurrent_eviction_while_waiting(
+        self, always_checkpoint: bool
+    ) -> None:
+        @lru_cache(maxsize=1, always_checkpoint=always_checkpoint)
+        async def fetch(key: int) -> int:
+            await checkpoint()
+            return key
+
+        results: list[int] = []
+
+        async def record(key: int) -> None:
+            results.append(await fetch(key))
+
+        async with create_task_group() as tg:
+            tg.start_soon(record, 1)
+            tg.start_soon(record, 1)
+            tg.start_soon(record, 2)
+            tg.start_soon(record, 3)
+
+        assert sorted(results) == [1, 1, 2, 3]
+        assert fetch.cache_info().currsize == 1
+
 
 class TestReduce:
     async def test_not_iterable(self) -> None:

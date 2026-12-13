@@ -44,10 +44,9 @@ P = ParamSpec("P")
 lru_cache_items: RunVar[
     WeakKeyDictionary[
         AsyncLRUCacheWrapper[Any, Any],
-        OrderedDict[
-            Hashable,
-            tuple[_InitialMissingType, Lock, float | None]
-            | tuple[Any, None, float | None],
+        tuple[
+            OrderedDict[Hashable, tuple[Any, float | None]],
+            dict[Hashable, Lock],
         ],
     ]
 ] = RunVar("lru_cache_items")
@@ -134,6 +133,40 @@ class AsyncLRUCacheWrapper(Generic[P, T]):
             cache.pop(self, None)
             self._hits = self._misses = self._currsize = 0
 
+    def _sync_currsize(
+        self,
+        cache: WeakKeyDictionary[
+            AsyncLRUCacheWrapper[Any, Any],
+            tuple[OrderedDict[Hashable, tuple[Any, float | None]], dict[Hashable, Lock]],
+        ],
+        cache_entry: OrderedDict[Hashable, tuple[Any, float | None]],
+    ) -> None:
+        current_entry = cache.get(self)
+        if current_entry is not None and current_entry[0] is cache_entry:
+            self._currsize = len(cache_entry)
+
+    def _lookup_cached(
+        self,
+        cache: WeakKeyDictionary[
+            AsyncLRUCacheWrapper[Any, Any],
+            tuple[OrderedDict[Hashable, tuple[Any, float | None]], dict[Hashable, Lock]],
+        ],
+        cache_entry: OrderedDict[Hashable, tuple[Any, float | None]],
+        key: Hashable,
+    ) -> T | _InitialMissingType:
+        if (entry := cache_entry.get(key)) is None:
+            return initial_missing
+
+        cached_value, expires_at = entry
+        if expires_at is not None and current_time() >= expires_at:
+            del cache_entry[key]
+            self._sync_currsize(cache, cache_entry)
+            return initial_missing
+
+        self._hits += 1
+        cache_entry.move_to_end(key)
+        return cast(T, cached_value)
+
     async def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
         # Easy case first: if maxsize == 0, no caching is done
         if self._maxsize == 0:
@@ -159,61 +192,53 @@ class AsyncLRUCacheWrapper(Generic[P, T]):
             lru_cache_items.set(cache)
 
         try:
-            cache_entry = cache[self]
+            cache_entry, in_flight = cache[self]
         except KeyError:
-            cache_entry = cache[self] = OrderedDict()
+            cache_entry = OrderedDict()
+            in_flight = {}
+            cache[self] = (cache_entry, in_flight)
 
-        cached_value: T | _InitialMissingType
-        try:
-            cached_value, lock, expires_at = cache_entry[key]
-        except KeyError:
-            # We're the first task to call this function
-            cached_value, lock, expires_at = (
-                initial_missing,
-                Lock(fast_acquire=not self._always_checkpoint),
-                None,
-            )
-            cache_entry[key] = cached_value, lock, expires_at
-
-        if lock is None:
-            if expires_at is not None and current_time() >= expires_at:
-                self._currsize -= 1
-                cached_value, lock, expires_at = (
-                    initial_missing,
-                    Lock(fast_acquire=not self._always_checkpoint),
-                    None,
-                )
-                cache_entry[key] = cached_value, lock, expires_at
-            else:
-                # The value was already cached
-                self._hits += 1
-                cache_entry.move_to_end(key)
+        while True:
+            if (cached_value := self._lookup_cached(cache, cache_entry, key)) is not initial_missing:
                 if self._always_checkpoint:
                     await checkpoint()
 
                 return cast(T, cached_value)
 
-        async with lock:
-            # Check if another task filled the cache while we acquired the lock
-            if (cached_value := cache_entry[key][0]) is initial_missing:
-                self._misses += 1
-                if self._maxsize is not None and self._currsize >= self._maxsize:
-                    cache_entry.popitem(last=False)
-                else:
-                    self._currsize += 1
+            if (lock := in_flight.get(key)) is None:
+                lock = Lock(fast_acquire=not self._always_checkpoint)
+                in_flight[key] = lock
 
-                value = await self.__wrapped__(*args, **kwargs)
-                expires_at = (
-                    current_time() + self._ttl if self._ttl is not None else None
-                )
-                cache_entry[key] = value, None, expires_at
-            else:
-                # Another task filled the cache while we were waiting for the lock
-                self._hits += 1
-                cache_entry.move_to_end(key)
-                value = cast(T, cached_value)
+            try:
+                async with lock:
+                    if (
+                        cached_value := self._lookup_cached(cache, cache_entry, key)
+                    ) is not initial_missing:
+                        return cast(T, cached_value)
 
-        return value
+                    if in_flight.get(key) is not lock:
+                        continue
+
+                    self._misses += 1
+                    try:
+                        value = await self.__wrapped__(*args, **kwargs)
+                    finally:
+                        if in_flight.get(key) is lock:
+                            in_flight.pop(key, None)
+
+                    expires_at = (
+                        current_time() + self._ttl if self._ttl is not None else None
+                    )
+                    if self._maxsize is not None:
+                        while len(cache_entry) >= self._maxsize:
+                            cache_entry.popitem(last=False)
+
+                    cache_entry[key] = value, expires_at
+                    self._sync_currsize(cache, cache_entry)
+                    return value
+            finally:
+                if in_flight.get(key) is lock and not lock.locked():
+                    in_flight.pop(key, None)
 
     def __get__(
         self, instance: object, owner: type | None = None
