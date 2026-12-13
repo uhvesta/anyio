@@ -820,6 +820,28 @@ class TestBlockingPortal:
 
         assert cancelled
 
+    async def test_start_task_soon_cancel_racing_with_stop(self) -> None:
+        started = threading.Event()
+
+        async def stopper(portal: BlockingPortal) -> None:
+            await to_thread.run_sync(started.wait)
+            await portal.stop()
+
+        def worker(portal: BlockingPortal) -> None:
+            started.set()
+            try:
+                future = portal.start_task_soon(sleep, 10)
+            except RuntimeError:
+                return
+
+            future.cancel()
+
+        with fail_after(2):
+            async with BlockingPortal() as portal:
+                async with create_task_group() as tg:
+                    tg.start_soon(stopper, portal)
+                    await to_thread.run_sync(worker, portal)
+
     def test_start_task_soon_with_name(
         self, anyio_backend_name: str, anyio_backend_options: dict[str, Any]
     ) -> None:
