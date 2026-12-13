@@ -2330,7 +2330,11 @@ class TestRunner(abc.TestRunner):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self._runner.__exit__(exc_type, exc_val, exc_tb)
+        sync_state = _get_loop_sync_state(self.get_loop())
+        try:
+            self._runner.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            sync_state.close()
 
     def get_loop(self) -> AbstractEventLoop:
         return self._runner.get_loop()
@@ -2494,6 +2498,64 @@ class _ProcessStreamProtocol(asyncio.subprocess.SubprocessStreamProtocol):
         self.exited.set()
 
 
+class _LoopSyncState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closed = False
+        self.pending_futures: set[concurrent.futures.Future[Any]] = set()
+
+    def register(
+        self, loop: AbstractEventLoop, fut: concurrent.futures.Future[Any]
+    ) -> None:
+        with self.lock:
+            if self.closed or loop.is_closed():
+                raise RunFinishedError
+
+            self.pending_futures.add(fut)
+
+    def try_claim(self, fut: concurrent.futures.Future[Any]) -> bool:
+        with self.lock:
+            if fut not in self.pending_futures:
+                return False
+
+            self.pending_futures.remove(fut)
+            return True
+
+    def discard(self, fut: concurrent.futures.Future[Any]) -> None:
+        with self.lock:
+            self.pending_futures.discard(fut)
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            pending = list(self.pending_futures)
+            self.pending_futures.clear()
+
+        for fut in pending:
+            if not fut.done():
+                try:
+                    if fut.set_running_or_notify_cancel():
+                        fut.set_exception(RunFinishedError())
+                except (RuntimeError, concurrent.futures.InvalidStateError):
+                    pass
+
+
+_loop_sync_states: WeakKeyDictionary[AbstractEventLoop, _LoopSyncState] = (
+    WeakKeyDictionary()
+)
+_loop_sync_states_lock = threading.Lock()
+
+
+def _get_loop_sync_state(loop: AbstractEventLoop) -> _LoopSyncState:
+    with _loop_sync_states_lock:
+        state = _loop_sync_states.get(loop)
+        if state is None:
+            state = _LoopSyncState()
+            _loop_sync_states[loop] = state
+
+        return state
+
+
 class AsyncIOBackend(AsyncBackend):
     @classmethod
     def run(
@@ -2527,7 +2589,11 @@ class AsyncIOBackend(AsyncBackend):
                 loop_factory = winloop.new_event_loop
 
         with Runner(debug=debug, loop_factory=loop_factory) as runner:
-            return runner.run(wrapper())
+            sync_state = _get_loop_sync_state(runner.get_loop())
+            try:
+                return runner.run(wrapper())
+            finally:
+                sync_state.close()
 
     @classmethod
     def current_token(cls) -> object:
@@ -2682,18 +2748,64 @@ class AsyncIOBackend(AsyncBackend):
                 if scope is not None:
                     scope._tasks.discard(task)
 
+        def schedule_task() -> None:
+            if not sync_state.try_claim(f) or f.cancelled():
+                coro.close()
+                return
+
+            try:
+                task = loop.create_task(coro)
+            except BaseException as exc:
+                coro.close()
+                if f.set_running_or_notify_cancel():
+                    f.set_exception(exc)
+
+                if not isinstance(exc, Exception):
+                    raise
+
+                return
+
+            def cancel_task(fut: concurrent.futures.Future[T_co]) -> None:
+                if fut.cancelled() and not task.done():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(task.cancel)
+
+            def copy_result(t: asyncio.Task[T_co]) -> None:
+                if t.cancelled():
+                    f.cancel()
+                elif (exc := t.exception()) is not None:
+                    if type(exc) is concurrent.futures.CancelledError:
+                        exc = CancelledError(*exc.args).with_traceback(
+                            exc.__traceback__
+                        )
+                    if f.set_running_or_notify_cancel():
+                        f.set_exception(exc)
+                elif f.set_running_or_notify_cancel():
+                    f.set_result(t.result())
+
+            f.add_done_callback(cancel_task)
+            task.add_done_callback(copy_result)
+
         loop = cast(
             "AbstractEventLoop", token or threadlocals.current_token.native_token
         )
-        if loop.is_closed():
-            raise RunFinishedError
-
+        sync_state = _get_loop_sync_state(loop)
+        f: concurrent.futures.Future[T_co] = Future()
+        sync_state.register(loop, f)
         context = copy_context()
         context.run(set_current_async_library, "asyncio")
         scope = getattr(threadlocals, "current_cancel_scope", None)
-        f: concurrent.futures.Future[T_co] = context.run(
-            asyncio.run_coroutine_threadsafe, task_wrapper(), loop=loop
-        )
+        coro = task_wrapper()
+        try:
+            context.run(loop.call_soon_threadsafe, schedule_task)
+        except RuntimeError:
+            sync_state.discard(f)
+            coro.close()
+            if loop.is_closed():
+                raise RunFinishedError from None
+
+            raise
+
         return f.result()
 
     @classmethod
@@ -2705,6 +2817,9 @@ class AsyncIOBackend(AsyncBackend):
     ) -> T_Retval:
         @wraps(func)
         def wrapper() -> None:
+            if not sync_state.try_claim(f):
+                return
+
             try:
                 set_current_async_library("asyncio")
                 f.set_result(func(*args))
@@ -2716,11 +2831,18 @@ class AsyncIOBackend(AsyncBackend):
         loop = cast(
             "AbstractEventLoop", token or threadlocals.current_token.native_token
         )
-        if loop.is_closed():
-            raise RunFinishedError
-
+        sync_state = _get_loop_sync_state(loop)
         f: concurrent.futures.Future[T_Retval] = Future()
-        loop.call_soon_threadsafe(wrapper)
+        sync_state.register(loop, f)
+        try:
+            loop.call_soon_threadsafe(wrapper)
+        except RuntimeError:
+            sync_state.discard(f)
+            if loop.is_closed():
+                raise RunFinishedError from None
+
+            raise
+
         return f.result()
 
     @classmethod

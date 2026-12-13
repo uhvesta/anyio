@@ -21,7 +21,7 @@ from contextvars import Context
 from dataclasses import dataclass, field
 from functools import partial
 from inspect import isawaitable
-from threading import Lock, Thread, current_thread, get_ident
+from threading import Lock, RLock, Thread, current_thread, get_ident
 from types import TracebackType
 from typing import (
     Any,
@@ -200,6 +200,8 @@ class BlockingPortal:
         self._event_loop_thread_id: int | None = get_ident()
         self._stop_event = Event()
         self._task_group = create_task_group()
+        self._lock = RLock()
+        self._pending_futures: set[Future[Any]] = set()
 
     async def __aenter__(self) -> Self:
         await self._task_group.__aenter__()
@@ -211,16 +213,34 @@ class BlockingPortal:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool:
-        await self.stop()
-        return await self._task_group.__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self.stop()
+            return await self._task_group.__aexit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._close_pending_futures()
 
     def _check_running(self) -> None:
-        if self._event_loop_thread_id is None:
-            raise RuntimeError("This portal is not running")
-        if self._event_loop_thread_id == get_ident():
-            raise RuntimeError(
-                "This method cannot be called from the event loop thread"
-            )
+        with self._lock:
+            if self._event_loop_thread_id is None:
+                raise RuntimeError("This portal is not running")
+            if self._event_loop_thread_id == get_ident():
+                raise RuntimeError(
+                    "This method cannot be called from the event loop thread"
+                )
+
+    def _close_pending_futures(self) -> None:
+        with self._lock:
+            self._event_loop_thread_id = None
+            pending = list(self._pending_futures)
+            self._pending_futures.clear()
+
+        for fut in pending:
+            if not fut.done():
+                try:
+                    if fut.set_running_or_notify_cancel():
+                        fut.set_exception(RuntimeError("This portal is not running"))
+                except RuntimeError:
+                    pass
 
     async def sleep_until_stopped(self) -> None:
         """Sleep until :meth:`stop` is called."""
@@ -237,7 +257,8 @@ class BlockingPortal:
             to let them finish before returning
 
         """
-        self._event_loop_thread_id = None
+        with self._lock:
+            self._event_loop_thread_id = None
         self._stop_event.set()
         if cancel_remaining:
             self._task_group.cancel_scope.cancel("the blocking portal is shutting down")
@@ -279,6 +300,10 @@ class BlockingPortal:
             future.cancel()
             future.set_running_or_notify_cancel()
         except BaseException as exc:
+            if not isinstance(exc, Exception):
+                with self._lock:
+                    self._event_loop_thread_id = None
+
             if future.set_running_or_notify_cancel():
                 future.set_exception(exc)
 
@@ -289,6 +314,8 @@ class BlockingPortal:
             if future.set_running_or_notify_cancel():
                 future.set_result(retval)
         finally:
+            with self._lock:
+                self._pending_futures.discard(future)
             scope = None  # type: ignore[assignment]
 
     def _spawn_task_from_thread(
@@ -387,10 +414,12 @@ class BlockingPortal:
 
         .. versionadded:: 4.16.0
         """
-        self._check_running()
-        source_token = current_token()
-        event = Event()
-        future: Future[T_Retval] = Future()
+        with self._lock:
+            self._check_running()
+            source_token = current_token()
+            event = Event()
+            future: Future[T_Retval] = Future()
+            self._pending_futures.add(future)
         cancellation: Future[None] = Future()
 
         async def run_call() -> None:
@@ -410,6 +439,8 @@ class BlockingPortal:
                 await self._call_func(func, args, {}, future)
 
         def notify_source(_: Future[T_Retval]) -> None:
+            with self._lock:
+                self._pending_futures.discard(future)
             try:
                 source_token.backend_class.try_run_sync_soon(
                     event.set, (), source_token.native_token
@@ -425,9 +456,14 @@ class BlockingPortal:
                     future.set_exception(exc)
 
         future.add_done_callback(notify_source)
-        self._token.backend_class.try_run_sync_soon(
-            spawn_task, (), self._token.native_token
-        )
+        try:
+            self._token.backend_class.try_run_sync_soon(
+                spawn_task, (), self._token.native_token
+            )
+        except BaseException:
+            with self._lock:
+                self._pending_futures.discard(future)
+            raise
         try:
             await event.wait()
         except get_cancelled_exc_class():
@@ -483,9 +519,18 @@ class BlockingPortal:
         .. versionadded:: 3.0
 
         """
-        self._check_running()
-        f: Future[T_Retval] = Future()
-        self._spawn_task_from_thread(func, args, {}, name, f)
+        with self._lock:
+            self._check_running()
+            f: Future[T_Retval] = Future()
+            self._pending_futures.add(f)
+
+        try:
+            self._spawn_task_from_thread(func, args, {}, name, f)
+        except BaseException:
+            with self._lock:
+                self._pending_futures.discard(f)
+            raise
+
         return f
 
     def start_task(
@@ -523,13 +568,30 @@ class BlockingPortal:
                     )
                     task_status_future.set_exception(exc)
 
-        self._check_running()
-        task_status_future: Future = Future()
-        task_status = _BlockingPortalTaskStatus(task_status_future)
-        f: Future = Future()
-        f.add_done_callback(task_done)
-        self._spawn_task_from_thread(func, args, {"task_status": task_status}, name, f)
-        return f, task_status_future.result()
+        with self._lock:
+            self._check_running()
+            task_status_future: Future = Future()
+            task_status = _BlockingPortalTaskStatus(task_status_future)
+            f: Future = Future()
+            f.add_done_callback(task_done)
+            self._pending_futures.add(f)
+            self._pending_futures.add(task_status_future)
+
+        try:
+            self._spawn_task_from_thread(
+                func, args, {"task_status": task_status}, name, f
+            )
+        except BaseException:
+            with self._lock:
+                self._pending_futures.discard(f)
+                self._pending_futures.discard(task_status_future)
+            raise
+
+        try:
+            return f, task_status_future.result()
+        finally:
+            with self._lock:
+                self._pending_futures.discard(task_status_future)
 
     def wrap_async_context_manager(
         self, cm: AbstractAsyncContextManager[T_co]
